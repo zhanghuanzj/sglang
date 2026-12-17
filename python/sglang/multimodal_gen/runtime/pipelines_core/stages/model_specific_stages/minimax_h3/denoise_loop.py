@@ -2,12 +2,13 @@
 """MiniMax H3 cfg-distilled full denoise loop.
 
 Per step, the positive presentation is forwarded exactly once. Video and audio
-target rows chain through the Euler-eta0 update while visual and audio condition
+target rows use Euler by default or optional res_multistep while condition
 rows stay pinned to their noised step-0 anchors.
 """
 
 from __future__ import annotations
 
+import os
 from contextlib import AbstractContextManager, nullcontext
 from typing import Any, Callable
 
@@ -478,6 +479,14 @@ def minimax_h3_denoise_loop(
         raise ValueError("video/audio sigma schedules must have equal length")
     if len(sigmas_video) < 2:
         raise ValueError("sigma schedules need at least 2 entries")
+    sampler = os.getenv("H3_SGLANG_SAMPLER", "euler")
+    if sampler not in ("euler", "res_multistep"):
+        raise ValueError(f"Unsupported H3_SGLANG_SAMPLER: {sampler}")
+    if rollout_ctx is not None and sampler != "euler":
+        raise ValueError("H3 rollout requires the Euler sampler")
+    if float(os.getenv("H3_SGLANG_SPARSE_KEEP", "0")):
+        raise ValueError("The H3 SM80 projection profile requires dense attention")
+    audit_path = os.getenv("H3_SGLANG_AUDIT")
     n_cond = positive.video_target_start
     if keyframe_cond_rows is None:
         if n_cond != 0:
@@ -546,18 +555,24 @@ def minimax_h3_denoise_loop(
     # one pass here instead of topping up step by step inside the loop.
     adaln_plan_slots = model.prepare_adaln_plans([entry[0] for entry in timestep_plan])
 
-    # match the scheduler's device-fp32 math once, then reuse one denoised
-    # scratch per modality instead of allocating intermediates every step
-    video_sigmas = torch.tensor(sigmas_video, dtype=torch.float32, device=device)
-    audio_sigmas = torch.tensor(sigmas_audio, dtype=torch.float32, device=device)
-    video_sigma_ratios = video_sigmas[1:] / video_sigmas[:-1]
-    audio_sigma_ratios = audio_sigmas[1:] / audio_sigmas[:-1]
     video_sigma_t = 1.0 - video_step_t
     audio_sigma_t = 1.0 - audio_step_t
-    video_one_minus_sigma_ratios = 1.0 - video_sigma_ratios
-    audio_one_minus_sigma_ratios = 1.0 - audio_sigma_ratios
-    video_denoised_scratch = torch.empty_like(video_rows[video_target_slice])
-    audio_denoised_scratch = torch.empty_like(audio_rows[audio_target_slice])
+    if sampler == "res_multistep":
+        from .res_multistep import ResMultistepUpdate
+
+        update_video = ResMultistepUpdate(sigmas_video, device)
+        update_audio = ResMultistepUpdate(sigmas_audio, device)
+    else:
+        # match the scheduler's device-fp32 math once, then reuse one denoised
+        # scratch per modality instead of allocating intermediates every step
+        video_sigmas = torch.tensor(sigmas_video, dtype=torch.float32, device=device)
+        audio_sigmas = torch.tensor(sigmas_audio, dtype=torch.float32, device=device)
+        video_sigma_ratios = video_sigmas[1:] / video_sigmas[:-1]
+        audio_sigma_ratios = audio_sigmas[1:] / audio_sigmas[:-1]
+        video_one_minus_sigma_ratios = 1.0 - video_sigma_ratios
+        audio_one_minus_sigma_ratios = 1.0 - audio_sigma_ratios
+        video_denoised_scratch = torch.empty_like(video_rows[video_target_slice])
+        audio_denoised_scratch = torch.empty_like(audio_rows[audio_target_slice])
     if rollout_ctx is not None:
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.minimax_h3_rollout import (
             minimax_h3_rollout_update_video_target,
@@ -566,6 +581,7 @@ def minimax_h3_denoise_loop(
         rollout_ctx.batch._h3_rollout_sigma_max = float(max(sigmas_video))
         video_target = video_rows[video_target_slice]
         rollout_ctx.collector.record_initial(video_target.detach().clone())
+    actual_dit_calls = 0
     for step in range(num_steps):
         step_cm = step_profiler(step) if step_profiler is not None else nullcontext()
         with step_cm:
@@ -597,6 +613,7 @@ def minimax_h3_denoise_loop(
                     v_video, v_audio = model(**fk)
                 else:
                     v_video, v_audio = model_forward(model, fk, step)
+                actual_dit_calls += 1
                 # The model outputs are inference tensors. Keep their disposable
                 # fp32 velocity updates in the same context so ``out=velocity``
                 # can reuse the output storage without an extra clone.
@@ -626,6 +643,8 @@ def minimax_h3_denoise_loop(
                         log_sum,
                         log_count,
                     )
+                elif sampler == "res_multistep":
+                    update_video(video_target, mv_video_t, video_sigma_t[step], step)
                 else:
                     _minimax_h3_update_target_rows_(
                         video_target,
@@ -638,18 +657,29 @@ def minimax_h3_denoise_loop(
                     )
 
                 audio_target = audio_rows[audio_target_slice]
-                _minimax_h3_update_target_rows_(
-                    audio_target,
-                    mv_audio_t,
-                    sigma_t=audio_sigma_t[step],
-                    sigma_curr=s_a,
-                    sigma_ratio=audio_sigma_ratios[step],
-                    one_minus_sigma_ratio=audio_one_minus_sigma_ratios[step],
-                    denoised_scratch=audio_denoised_scratch,
-                )
+                if sampler == "res_multistep":
+                    update_audio(audio_target, mv_audio_t, audio_sigma_t[step], step)
+                else:
+                    _minimax_h3_update_target_rows_(
+                        audio_target,
+                        mv_audio_t,
+                        sigma_t=audio_sigma_t[step],
+                        sigma_curr=s_a,
+                        sigma_ratio=audio_sigma_ratios[step],
+                        one_minus_sigma_ratio=audio_one_minus_sigma_ratios[step],
+                        denoised_scratch=audio_denoised_scratch,
+                    )
             if on_step is not None:
                 on_step(step, video_rows, audio_rows)
 
+    if audit_path:
+        from sglang.multimodal_gen.runtime.models.dits.minimax_h3_int8 import (
+            audit_denoising,
+        )
+
+        audit_denoising(
+            audit_path, sampler, sigmas_video, sigmas_audio, actual_dit_calls, model
+        )
     return video_rows, audio_rows
 
 

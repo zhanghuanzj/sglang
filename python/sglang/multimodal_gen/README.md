@@ -111,6 +111,46 @@ sglang generate \
 
 For more usage examples (e.g. OpenAI compatible API, server mode), check the [CLI reference](https://docs.sglang.io/docs/sglang-diffusion/api/cli).
 
+### MiniMax H3 on A100 (SM80)
+
+The optional single-GPU profile targets MiniMax H3 Ref2VA with serialized
+ConvRot INT8 weights, grouped QKV layout, dense PyTorch SDPA, and 20 steps.
+Set these before creating the worker. Without these flags, H3 keeps the
+upstream Euler sampler and the standard projection backend.
+
+```bash
+export H3_SGLANG_SM80=1
+export H3_SGLANG_SAMPLER=res_multistep
+export H3_SGLANG_ADALN_CACHE=1
+export H3_SGLANG_ADALN_CACHE_MIB=1536
+# Optional JSONL counters, one path per worker
+export H3_SGLANG_AUDIT="$PWD/denoising.jsonl"
+```
+
+Install the `diffusion` and `h3-sm80` extras. The first eligible projection
+builds a CUDA library with nvcc and a C++20 host compiler. Set
+`SGLANG_CACHE_DIR` to a writable directory for reuse across restarts.
+The tested stack uses Python 3.12, PyTorch 2.14.1 with CUDA 13.0 and
+comfy-kitchen 0.2.43. The wheel includes the kernel source.
+
+- Use one resident DiT in eager mode with `minimax_h3_adaln_online=False`,
+  layerwise offload disabled, and fixed weights. The bounded AdaLN cache
+  keys the exact embedding bytes and invalidates on a model weight refresh.
+- The optimized path fuses ConvRot and row quantization for contiguous BF16
+  inputs with at least 4,096 rows, group size 256 and no bias. Only the
+  7168 → 5376 and 14336 → 5376 projections use it. Other layouts use the
+  existing backend.
+- Set `num_inference_steps=20`, `flow_shift=12.0`, `audio_flow_shift=3.0`
+  and `reference_resize_mode="match"` on the generation request. The
+  sampler maintains separate video and audio history for each request.
+- For the 50-block model, expect 1,000 calls to each projection per
+  20-step video. Subtract successive `sm80_calls_cumulative` records when
+  reusing the same worker. Use `H3_SGLANG_SAMPLER=euler` for rollouts.
+
+Run `pytest python/sglang/multimodal_gen/test/unit/test_minimax_h3_sm80.py`
+to check the sampler, cache and projection fallback. The two CUDA parity
+tests require an SM80 GPU and the optional dependencies above.
+
 ## Contributing
 
 All contributions are welcome. The contribution guide is available [here](https://docs.sglang.io/docs/sglang-diffusion/contributing).

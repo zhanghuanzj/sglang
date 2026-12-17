@@ -191,6 +191,20 @@ class ConvRotInt8ComfyKitchenLinearMethod(LinearMethodBase):
             x = x.reshape(-1, orig_shape[-1])
         x = x.contiguous()
 
+        if (
+            x.shape[1] in (7168, 14336)
+            and layer.weight.shape[0] == 5376
+            and not torch.compiler.is_compiling()
+            and os.getenv("H3_SGLANG_SM80") == "1"
+        ):
+            from sglang.multimodal_gen.runtime.layers.quantization.convrot_sm80 import (
+                try_linear,
+            )
+
+            fast = try_linear(x, layer.weight, layer.weight_scale, bias, self.group_size)
+            if fast is not None:
+                return fast.reshape(*orig_shape[:-1], fast.shape[-1])
+
         def run(rows: torch.Tensor) -> torch.Tensor:
             return torch.ops.comfy_kitchen.int8_linear(
                 rows,

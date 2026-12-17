@@ -104,6 +104,10 @@ from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
     native_adaln_weight_files,
 )
+from sglang.multimodal_gen.runtime.models.dits.minimax_h3_int8 import (
+    ExactAdaLNCache,
+    attention_calls,
+)
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn_attention import (
     MiniMaxH3VDNHybridAttention,
 )
@@ -948,6 +952,8 @@ def _minimax_h3_attention_core_impl(
                 max_seqlen=max_seqlen,
                 cu_seqlens_host=cu_seqlens_host,
             )
+            if not torch.compiler.is_compiling() and os.getenv("H3_SGLANG_AUDIT"):
+                attention_calls[type(attention._attention_impl).__name__] += 1
     if ulysses_active:
         out = _usp_output_all_to_all(out[None], head_dim=2)[0]
     return out
@@ -2115,6 +2121,9 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         Cached plans are weight-derived values; keeping them after an update
         silently serves the previous checkpoint's conditioning.
         """
+        exact_cache = getattr(self, "_h3_exact_adaln_cache", None)
+        if exact_cache is not None:
+            exact_cache.invalidate()
         cache = self.adaln_cache
         if cache is None:
             return
@@ -2357,6 +2366,19 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             if self._adaln_precomputed
             else None
         )
+        self._h3_exact_adaln_cache = None
+        if os.getenv("H3_SGLANG_ADALN_CACHE") == "1":
+            if (
+                self.adaln_cache is not None
+                or tp_size != 1
+                or ulysses_size != 1
+                or get_ring_ctx()[0] != 1
+            ):
+                raise ValueError(
+                    "Exact AdaLN reuse requires one resident GPU and online projections"
+                )
+            budget_mib = int(os.getenv("H3_SGLANG_ADALN_CACHE_MIB", "1536"))
+            self._h3_exact_adaln_cache = ExactAdaLNCache(budget_mib * 1024**2)
         # Component overrides disappear when the loader context exits. Preserve
         # only that selection; process-wide overrides are resolved at first use.
         self._component_attention_backend_override = (
@@ -3007,6 +3029,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 self._h3_spectrum_last_audio = None
                 self._h3_spectrum_last_video = None
         block_adaln_params = None
+        final_adaln_params = None
         adaln_cache_plan_index = None
         # Skip-step forecasts still run embed + final_layer. Do not touch
         # per-block AdaLN or the 50-layer stack — that is what lets Spectrum
@@ -3023,6 +3046,14 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 block_adaln_params = self.adaln_cache.block_all(
                     cache_plan_index=adaln_cache_plan_index,
                     num_timesteps=adaln_input.shape[0],
+                )
+            elif self._h3_exact_adaln_cache is not None:
+                if is_layerwise_offloaded_module(self):
+                    raise ValueError("Exact AdaLN reuse requires resident DiT blocks")
+                block_adaln_params, final_adaln_params = (
+                    self._h3_exact_adaln_cache.project(
+                        adaln_input, self.blocks, self.final_layer
+                    )
                 )
             elif self._can_batch_block_adaln():
                 local_adaln = torch.stack(
@@ -3079,7 +3110,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             adaln_input=adaln_input,
             inverse_indices=block_inverse,
             adaln_params=(
-                None
+                final_adaln_params
                 if adaln_cache_plan_index is None
                 else self.adaln_cache.final(
                     adaln_cache_plan_index,

@@ -108,6 +108,7 @@ url = "https://pypi.org/simple"
 default = true
 
 [project.optional-dependencies]
+h3-sm80 = ["comfy-kitchen==0.2.43"]
 checkpoint-engine = ["checkpoint-engine==0.1.2"]
 instanttensor = ["instanttensor>=0.1.9"]
 runai = ["runai-model-streamer[s3,gcs,azure]>=0.15.7"]
