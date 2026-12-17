@@ -113,6 +113,18 @@ For more usage examples (e.g. OpenAI compatible API, server mode), check the [CL
 
 ### MiniMax H3 on A100 (SM80)
 
+To build a separately named distribution from the current Git commit, run
+the following from the repository root with Python 3.12 and `build` installed.
+
+```bash
+python scripts/release/build_h3_sm80_wheel.py 0.5.23+vg.a100.20261217
+```
+
+The resulting `sglang-vg-a100` wheel omits optional Rust extensions and
+provides the same `sglang` import and command. Install it in a separate
+environment from upstream SGLang. Use `sglang-vg-a100[diffusion,h3-sm80]`
+when installing from a package index.
+
 The optional single-GPU profile targets MiniMax H3 Ref2VA with serialized
 ConvRot INT8 weights, grouped QKV layout, dense PyTorch SDPA, and 20 steps.
 Set these before creating the worker. Without these flags, H3 keeps the
